@@ -13,6 +13,38 @@ from adaptive_smc.smc_types import CriteriaFunction, SMCStatebis, Sampler, LogDe
 from adaptive_smc.utils import log_ess, normalize_log_weights, apply_vmap_batch
 
 
+# Independent PRNG stream for stochastic optimisation procedures: folding a fixed tag into the sampler key
+# leaves the resampling / MCMC random streams (and hence the results of deterministic optimisers) unchanged.
+_OPTIMISATION_STREAM_TAG = 0x0B7153ED
+
+
+def _optimisation_key(key: PRNGKey, i) -> PRNGKey:
+    return jax.random.fold_in(jax.random.fold_in(key, _OPTIMISATION_STREAM_TAG), i)
+
+
+def _make_minibatch_criteria_fun(fun_on, particles, proposed_particles, log_weights, log_weights_current_proposal, g):
+    r"""
+    Minibatch version of the criteria estimate: fun(param, key, size) evaluates the same self-normalised
+    estimator on `size` couples (z, z') drawn uniformly with replacement among all the couples.
+    Used by stochastic-gradient optimisation procedures.
+    """
+    dim = particles.shape[-1]
+    flat_particles = particles.reshape(-1, dim)
+    flat_proposed_particles = proposed_particles.reshape(-1, dim)
+    flat_log_weights = log_weights.reshape(-1)
+    flat_log_weights_current_proposal = jnp.broadcast_to(log_weights_current_proposal, log_weights.shape).reshape(-1)
+    flat_g = jnp.broadcast_to(g, log_weights.shape).reshape(-1)
+    n = flat_log_weights.shape[0]
+
+    def minibatch(param, key, size):
+        idx = jax.random.randint(key, (1, size), 0, n)  # (1, size): the estimator expects (chains, P) arrays
+        return fun_on(param, flat_particles.at[idx].get(), flat_proposed_particles.at[idx].get(),
+                      flat_log_weights.at[idx].get(), flat_log_weights_current_proposal.at[idx].get(),
+                      flat_g.at[idx].get())
+
+    return minibatch
+
+
 class GenericAdaptiveWasteFreeTemperingSMC:
     """
         A class that implements an adaptive Tempering SMC algorithm with waste-free SMC using parametric Metropolis-Hastings kernels.
@@ -80,12 +112,14 @@ class GenericAdaptiveWasteFreeTemperingSMC:
             and jnp.array_equal(optimisation_grid, grid_criteria)
         )
 
-    def _tune_parameter(self, to_optimize, previous_parameter, criteria_row):
+    def _tune_parameter(self, to_optimize, previous_parameter, criteria_row, key=None):
         if self._reuse_criteria_grid:
             best_idx = jnp.argmax(criteria_row, keepdims=True).at[0].get()
             best = self.grid_criteria.at[best_idx].get()
             # If every grid point is masked (ESS too low everywhere), keep the previous parameter.
             return jnp.where(jnp.any(jnp.isfinite(criteria_row)), best, previous_parameter)
+        if getattr(self.optimisation, "is_stochastic", False):
+            return self.optimisation(to_optimize, previous_parameter, key)
         return self.optimisation(to_optimize, previous_parameter)
 
     def log_tgt_fn(self, lmbda):
@@ -149,7 +183,7 @@ class GenericAdaptiveWasteFreeTemperingSMC:
         log_weights_current_proposal = jnp.vectorize(log_my_current_proposal, signature="(d),(d)->()")(particles,
                                                                                                        proposed_particles)
 
-        def fun(param):
+        def fun_on(param, particles, proposed_particles, log_weights, log_weights_current_proposal, g):
             _state = SMCStatebis(
                 state.particles,
                 state.proposed_particles,
@@ -190,6 +224,11 @@ class GenericAdaptiveWasteFreeTemperingSMC:
                 value = jnp.where(ess >= self.min_ess_fraction_criteria * _weights.size, value, -jnp.inf)
             return value
 
+        def fun(param):
+            return fun_on(param, particles, proposed_particles, log_weights, log_weights_current_proposal, g)
+
+        fun.minibatch = _make_minibatch_criteria_fun(fun_on, particles, proposed_particles, log_weights,
+                                                     log_weights_current_proposal, g)
         return fun
 
     def sample(self, key: PRNGKey, num_parallel_chain: int, num_mcmc_steps: int,
@@ -299,7 +338,8 @@ class GenericAdaptiveWasteFreeTemperingSMC:
                                         self.batch_size_criteria)
         criteria = criteria.at[0].set(criteria_row)
 
-        new_mh_proposal_parameter = self._tune_parameter(to_optimize, initial_mh_proposal_parameter, criteria_row)
+        new_mh_proposal_parameter = self._tune_parameter(to_optimize, initial_mh_proposal_parameter, criteria_row,
+                                                         _optimisation_key(key, 0))
         mh_proposal_parameters = mh_proposal_parameters.at[0].set(new_mh_proposal_parameter)
 
         new_state = SMCStatebis(
@@ -468,7 +508,7 @@ class GenericAdaptiveWasteFreeTemperingSMC:
                                             self.batch_size_criteria)
             criteria = criteria.at[i].set(criteria_row)
             new_mh_proposal_parameter = self._tune_parameter(to_optimize, mh_proposal_parameters.at[i - 1].get(),
-                                                             criteria_row)
+                                                             criteria_row, _optimisation_key(key, i))
             mh_proposal_parameters = mh_proposal_parameters.at[i].set(new_mh_proposal_parameter)
 
             new_state = SMCStatebis(
@@ -571,7 +611,7 @@ class GenericAdaptiveWasteFreeTemperingSMC:
         log_weights_current_proposal = jnp.vectorize(log_my_current_proposal, signature="(d),(d)->()")(particles,
                                                                                                        proposed_particles)
 
-        def fun(param):
+        def fun_on(param, particles, proposed_particles, log_weights, log_weights_current_proposal, g):
             _state = SMCStatebis(
                 state.particles,
                 state.proposed_particles,
@@ -612,6 +652,11 @@ class GenericAdaptiveWasteFreeTemperingSMC:
                 value = jnp.where(ess >= self.min_ess_fraction_criteria * _weights.size, value, -jnp.inf)
             return value
 
+        def fun(param):
+            return fun_on(param, particles, proposed_particles, log_weights, log_weights_current_proposal, g)
+
+        fun.minibatch = _make_minibatch_criteria_fun(fun_on, particles, proposed_particles, log_weights,
+                                                     log_weights_current_proposal, g)
         return fun
 
     def low_memory_sample(self, key: PRNGKey, num_parallel_chain: int, num_mcmc_steps: int,
@@ -721,7 +766,8 @@ class GenericAdaptiveWasteFreeTemperingSMC:
                                         self.batch_size_criteria)
         criteria = criteria.at[0].set(criteria_row)
 
-        new_mh_proposal_parameter = self._tune_parameter(to_optimize, initial_mh_proposal_parameter, criteria_row)
+        new_mh_proposal_parameter = self._tune_parameter(to_optimize, initial_mh_proposal_parameter, criteria_row,
+                                                         _optimisation_key(key, 0))
         mh_proposal_parameters = mh_proposal_parameters.at[0].set(new_mh_proposal_parameter)
 
         new_state = SMCStatebis(
@@ -888,7 +934,7 @@ class GenericAdaptiveWasteFreeTemperingSMC:
             criteria_row = apply_vmap_batch(jax.vmap(to_optimize), self.grid_criteria, self.batch_size_criteria)
             criteria = criteria.at[i].set(criteria_row)
             new_mh_proposal_parameter = self._tune_parameter(to_optimize, mh_proposal_parameters.at[i - 1].get(),
-                                                             criteria_row)
+                                                             criteria_row, _optimisation_key(key, i))
             mh_proposal_parameters = mh_proposal_parameters.at[i].set(new_mh_proposal_parameter)
 
             new_state = SMCStatebis(

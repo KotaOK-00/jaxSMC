@@ -29,16 +29,23 @@ def experiment_rwmh(config, keys):
     num_parallel_chain = config.get('num_parallel_chain')
     num_mcmc_steps = config.get('num_mcmc_steps')
 
-    optimization_method_str = "make_optimize_within_a_fixed_grid"
+    # Switch between the grid search and (stochastic) gradient ascent with the `optimization_method` keyword.
+    optimization_method_str = config.get('optimization_method', "make_optimize_within_a_fixed_grid")
 
     tempering_length = config.get('tempering_length', 10 + dim)
     my_tempering_sequence = jnp.linspace(0, 1, tempering_length)
 
-    params_optimization_method = {"grid": jnp.linspace(0.01, 5, 500), "batch_size": 10}
+    default_params_optimization_method = {
+        "make_optimize_within_a_fixed_grid": {"grid": jnp.linspace(0.01, 5, 500), "batch_size": 10},
+        "make_optimize_with_gradient_ascent": {"n_steps": 100, "learning_rate": 0.05, "optimizer": "adam",
+                                               "minmax": (0.01, 5.), "log_scale": True},
+    }
+    params_optimization_method = {**default_params_optimization_method.get(optimization_method_str, {}),
+                                  **config.get('params_optimization_method', {})}
 
     loglikelihood_fn, base_measure_sampler, logbase_density_fn = construct_my_prior_and_target(config)
 
-    init_param = jnp.array([2.38])
+    init_param = jnp.array([config.get("init_param", 2.38)]).reshape(-1)
     config.update(
         {"optimization_method": optimization_method_str, "params_optimization_method": params_optimization_method,
          "proposal": "build_gaussian_rwmh_cov_proposal_gamma",
